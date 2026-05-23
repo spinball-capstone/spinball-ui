@@ -1,0 +1,747 @@
+# 🖥️프론트엔드 구현 가이드 — React + Three.js (R3F)
+
+> **이 문서는 백엔드에서 보낸 데이터를 받아 3D로 시각화하는 프론트엔드 구현 가이드입니다.**
+> **핵심:** 백엔드가 웹캠 방식이든 IMU 단독 방식이든 프론트엔드 코드는 동일합니다. 통신 규약(`00_DATA_PROTOCOL.md`)만 잘 따르면 됩니다.
+
+---
+
+## 0. 시작 전 체크리스트
+
+- [ ] **Bun** 설치 (https://bun.sh) — Node.js 18+도 같이 있으면 좋음
+- [ ] 통신 규약 문서(`00_DATA_PROTOCOL.md`) 숙지
+- [ ] 백엔드 또는 목업 서버 준비 (개발 시 목업으로 시작 권장)
+
+---
+
+## 1. 프로젝트 초기 세팅
+
+### 1-1. Vite로 React + TS 프로젝트 생성 (Bun)
+
+```bash
+bun create vite@latest trackball -- --template react-ts
+cd trackball
+bun install
+```
+
+### 1-2. 필수 패키지 설치
+
+```bash
+# 3D 렌더링 + 상태 관리
+bun add three @react-three/fiber @react-three/drei zustand
+
+# Three.js 타입
+bun add -D @types/three
+
+# Tailwind v4 — PostCSS / autoprefixer / init 명령 모두 불필요
+bun add -D tailwindcss @tailwindcss/vite
+```
+
+> **R3F 노트:** `@types/three`는 `three`의 메이저 라인과 맞춰주세요. r3f v9 · drei v10은 React 19 호환 라인입니다.
+
+### 1-3. 디렉토리 구조
+
+```
+trackball/
+  ├── index.html
+  ├── package.json
+  ├── bun.lock                          # bun lockfile
+  ├── vite.config.ts
+  ├── tsconfig*.json
+  ├── public/
+  └── src/
+      ├── main.tsx                      # React 엔트리포인트 (BrowserRouter + ReactQuery)
+      ├── App.tsx                       # 최상위 — <AppRouter /> 호출
+      ├── index.css                     # @import "tailwindcss";
+      ├── router/
+      │   └── AppRouter.tsx             # 라우트 정의 ( / , /history )
+      ├── pages/
+      │   ├── main/
+      │   │   └── MainPage.tsx          # 메인 (3D 트래킹) 화면
+      │   └── history/
+      │       └── HistoryPage.tsx       # 데이터 기록 그래프 화면
+      ├── components/
+      │   ├── Scene.tsx                 # <Canvas> 씬 전체
+      │   ├── Ball.tsx                  # 공 메시 + 회전/위치 적용
+      │   ├── TrajectoryLine.tsx        # 예측 궤적 점선
+      │   ├── Field.tsx                 # 야구장 환경
+      │   └── UIPanel.tsx               # 속도/RPM/상태 표시 (Tailwind)
+      ├── hooks/
+      │   └── useBallSocket.ts          # WebSocket 연결 및 데이터 수신
+      ├── stores/
+      │   └── ballStore.ts              # zustand 전역 데이터 저장소
+      ├── utils/
+      │   └── coordTransform.ts         # 좌표계 변환 헬퍼
+      └── types/
+          └── ball.ts                   # 공통 타입 (BallState, Vec3, Quat)
+```
+
+### 1-4. `vite.config.ts` (Tailwind v4 플러그인 포함)
+
+```ts
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
+
+export default defineConfig({
+  plugins: [react(), tailwindcss()],
+  server: {
+    port: 5173,
+    // WebSocket은 백엔드에 직접 연결하므로 프록시 불필요
+  },
+});
+```
+
+### 1-5. Tailwind v4 — `src/index.css`
+
+v4는 **CSS-only 설정이 기본**입니다. v3의 `@tailwind base; components; utilities;` 3줄은 한 줄로 끝나고, **`tailwind.config.ts` 같은 JS config는 사용하지 않습니다.** 테마 토큰도 CSS `@theme` 블록으로 표현합니다.
+
+```css
+@import "tailwindcss";
+
+/* 테마 토큰 — v3의 theme.extend 자리 */
+@theme {
+  --color-brand: #ffaa00;
+  --color-state-ready: #555555;
+  --color-state-flying: #ff8800;
+  --color-state-impact: #ff0044;
+}
+
+/* 캔버스 풀스크린 처리 */
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+```
+
+> **메모:** `--color-*` 토큰은 자동으로 `bg-*`, `text-*` 등 모든 색상 유틸리티로 노출됩니다. v3처럼 `theme.extend.colors`를 따로 등록하거나 `@config` 지시어로 JS config를 끌어올 필요가 없습니다.
+
+---
+
+## 2. 핵심 데이터 관리 — zustand + 핫패스 분리
+
+### 2-1. 왜 selector를 r3f에서 그대로 쓰면 안 되는가
+
+zustand의 `useStore(s => s.position)`은 store가 set될 때마다 **React 리렌더를 트리거**합니다. WebSocket에서 초당 60개의 데이터가 들어오는데 selector를 그대로 쓰면 **초당 60번 리렌더**가 발생해 화면이 끊깁니다.
+
+### 2-2. 정석 패턴 — "fast" 필드와 "ui" 필드 분리
+
+| 필드                                      | 갱신 빈도        | 접근 방식                                  |
+| ----------------------------------------- | ---------------- | ------------------------------------------ |
+| `quaternion`, `position`, `predictedPath` | 60Hz (매 프레임) | `useBallStore.getState()` (리렌더 0)       |
+| `state`, `speed`, `rpm`                   | 10Hz (throttled) | `useBallStore(s => s.speed)` (selector OK) |
+
+핵심은 **WebSocket 핸들러 단에서 UI 필드는 10Hz로 throttle해서만 set한다**는 것입니다. r3f 씬은 어차피 `getState()`로 직접 읽으므로 리렌더와 무관합니다.
+
+### 2-3. 타입 정의 — `src/types/ball.ts`
+
+```ts
+// 통신 규약 00_DATA_PROTOCOL.md §6 — 4개 상태
+export type BallState = "READY" | "WIND_UP" | "FLYING" | "IMPACT";
+
+export interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface Quat {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+}
+```
+
+### 2-4. 전역 데이터 저장소 — `src/stores/ballStore.ts`
+
+```ts
+import { create } from "zustand";
+import { subscribeWithSelector } from "zustand/middleware";
+import type { BallState, Vec3, Quat } from "../types/ball";
+
+interface BallStore {
+  // ── 매 프레임 갱신 필드 (useFrame에서 getState()로만 읽기) ──
+  quaternion: Quat;
+  position: Vec3;
+  predictedPath: Vec3[] | null;
+
+  // ── UI용 저빈도 필드 (selector 구독 OK, 10Hz throttle된 set) ──
+  state: BallState;
+  speed: number;
+  rpm: number;
+
+  // ── actions ──
+  setFastTelemetry: (data: { quaternion: Quat; position: Vec3 }) => void;
+  setUiTelemetry: (data: {
+    state: BallState;
+    speed: number;
+    rpm: number;
+  }) => void;
+  setPredictedPath: (path: Vec3[] | null) => void;
+}
+
+export const useBallStore = create<BallStore>()(
+  subscribeWithSelector((set) => ({
+    quaternion: { x: 0, y: 0, z: 0, w: 1 },
+    position: { x: 0, y: 0, z: 0 },
+    predictedPath: null,
+
+    state: "READY",
+    speed: 0,
+    rpm: 0,
+
+    setFastTelemetry: (data) => set(data),
+    setUiTelemetry: (data) => set(data),
+    setPredictedPath: (path) => set({ predictedPath: path }),
+  })),
+);
+```
+
+> **R3F 함정 메모:**
+>
+> - `setFastTelemetry`를 60Hz로 호출해도 **UI 컴포넌트는 `state`/`speed`/`rpm` selector만 구독하므로 리렌더되지 않습니다.** zustand는 selector 결과의 referential equality로 변경 여부를 판단합니다.
+> - `subscribeWithSelector` middleware는 transient 구독을 쓰기 위해 적용했습니다 (예: 카메라가 공 위치를 따라가야 할 때 `useBallStore.subscribe(s => s.position, fn)`, 또는 `TrajectoryLine`에서 path 변경 감지).
+> - 더 핫한 경로(예: wasm/worker에서 데이터가 오는 케이스)라면 store에 mutable ref를 두고 `set({}, true)` replace를 피하는 변형도 있지만, 60Hz 정도는 위 패턴으로 충분합니다.
+
+---
+
+## 3. WebSocket 연결 훅
+
+### 3-1. `src/hooks/useBallSocket.ts`
+
+```ts
+import { useEffect, useRef } from "react";
+import { useBallStore } from "../stores/ballStore";
+import type { BallState, Vec3 } from "../types/ball";
+
+const WS_URL = "ws://localhost:8000/stream";
+const UI_THROTTLE_MS = 100; // 10Hz
+
+export function useBallSocket() {
+  const wsRef = useRef<WebSocket | null>(null);
+  const lastUiUpdate = useRef(0);
+
+  useEffect(() => {
+    const ws = new WebSocket(WS_URL);
+    wsRef.current = ws;
+
+    ws.onopen = () => console.log("[WS] Connected");
+    ws.onerror = (err) => console.error("[WS] Error:", err);
+    ws.onclose = () => console.log("[WS] Disconnected");
+
+    ws.onmessage = (event) => {
+      try {
+        parseMessage(event.data as string, lastUiUpdate);
+      } catch (e) {
+        console.error("[WS] Parse error:", e, event.data);
+      }
+    };
+
+    return () => {
+      ws.close();
+    };
+  }, []);
+}
+
+function parseMessage(
+  raw: string,
+  lastUiUpdate: React.MutableRefObject<number>,
+) {
+  const parts = raw.split(",");
+  const type = parts[0];
+
+  if (type === "T") {
+    const [, state, speed, rpm, qx, qy, qz, qw, x, y, z] = parts;
+
+    // 매 프레임 핫패스 — 항상 갱신 (selector 구독자 없음 → 리렌더 0)
+    useBallStore.getState().setFastTelemetry({
+      quaternion: { x: +qx, y: +qy, z: +qz, w: +qw },
+      position: { x: +x, y: +y, z: +z },
+    });
+
+    // UI는 10Hz로 throttle (selector 구독자 있음)
+    const now = performance.now();
+    if (now - lastUiUpdate.current >= UI_THROTTLE_MS) {
+      lastUiUpdate.current = now;
+      useBallStore.getState().setUiTelemetry({
+        state: state as BallState,
+        speed: +speed,
+        rpm: +rpm,
+      });
+    }
+  } else if (type === "P") {
+    const n = +parts[1];
+    const points: Vec3[] = [];
+    for (let i = 0; i < n; i++) {
+      const idx = 2 + i * 3;
+      points.push({ x: +parts[idx], y: +parts[idx + 1], z: +parts[idx + 2] });
+    }
+    useBallStore.getState().setPredictedPath(points);
+  } else if (type === "E") {
+    console.error("[Backend Error]", parts[1], parts[2]);
+  }
+  // S (Status changed), 기타 무시
+}
+```
+
+---
+
+## 4. 좌표계 변환 유틸
+
+### 4-1. `src/utils/coordTransform.ts`
+
+```ts
+import * as THREE from "three";
+import type { Vec3, Quat } from "../types/ball";
+
+/** 백엔드 (Z-up) → Three.js (Y-up) 위치 변환 */
+export function backendPosToThree(pos: Vec3): THREE.Vector3 {
+  return new THREE.Vector3(pos.x, pos.z, -pos.y);
+}
+
+/** 백엔드 (Z-up) → Three.js (Y-up) Quaternion 변환 */
+export function backendQuatToThree(quat: Quat): THREE.Quaternion {
+  return new THREE.Quaternion(quat.x, quat.z, -quat.y, quat.w);
+}
+
+/** 백엔드 좌표 배열을 Three.js Vector3 배열로 변환 */
+export function pathToThree(path: Vec3[] | null): THREE.Vector3[] {
+  if (!path) return [];
+  return path.map((p) => new THREE.Vector3(p.x, p.z, -p.y));
+}
+```
+
+> **변환 검증 팁:** 백엔드에 (1, 0, 0)을 보내면 Three.js 화면에서 공이 오른쪽으로, (0, 0, 1)을 보내면 위쪽으로 가야 합니다.
+
+---
+
+## 5. 공 컴포넌트 (가장 중요)
+
+### 5-1. `src/components/Ball.tsx`
+
+```tsx
+import { useRef } from "react";
+import { useFrame } from "@react-three/fiber";
+import * as THREE from "three";
+import { Trail } from "@react-three/drei";
+import { useBallStore } from "../stores/ballStore";
+import { backendPosToThree, backendQuatToThree } from "../utils/coordTransform";
+
+export function Ball() {
+  const meshRef = useRef<THREE.Mesh>(null);
+
+  // 보간용 임시 객체 — 매 프레임 새로 만들면 GC 폭발
+  const targetPos = useRef(new THREE.Vector3());
+  const targetQuat = useRef(new THREE.Quaternion());
+
+  useFrame((_, delta) => {
+    if (!meshRef.current) return;
+
+    // ★ selector 안 쓰고 getState()로 직접 읽기 — 리렌더 0
+    const { position, quaternion } = useBallStore.getState();
+
+    targetPos.current.copy(backendPosToThree(position));
+    targetQuat.current.copy(backendQuatToThree(quaternion));
+
+    // 위치 lerp (delta 기반으로 프레임레이트 독립)
+    const posFactor = 1 - Math.exp(-delta * 15);
+    meshRef.current.position.lerp(targetPos.current, posFactor);
+
+    // 회전 slerp
+    const quatFactor = 1 - Math.exp(-delta * 20);
+    meshRef.current.quaternion.slerp(targetQuat.current, quatFactor);
+  });
+
+  return (
+    <Trail width={0.3} length={6} color="#ffaa00" attenuation={(t) => t * t}>
+      <mesh ref={meshRef} castShadow>
+        <sphereGeometry args={[0.037, 32, 32]} />
+        <meshStandardMaterial color="white" roughness={0.6} />
+        {/* 회전이 보이도록 적도/극 마커 */}
+        <mesh>
+          <torusGeometry args={[0.037, 0.002, 8, 32]} />
+          <meshStandardMaterial color="red" />
+        </mesh>
+      </mesh>
+    </Trail>
+  );
+}
+```
+
+### 5-2. 보간 계수 튜닝
+
+`delta * 15`, `delta * 20`은 부드러움 vs 반응성의 trade-off입니다.
+
+- 값이 클수록 → 빠르게 따라감 (떨림 가능성)
+- 값이 작을수록 → 부드럽지만 늦게 따라감 (지연 느낌)
+
+저속 토스 기준 **15~25** 정도가 자연스럽습니다.
+
+### 5-3. R3F 함정 메모
+
+- `useFrame` 안에서 **절대 `useBallStore(s => s.position)`을 쓰지 마세요.** 매 프레임 hook 재호출 + 리렌더 폭탄.
+- 야구공 표준 반경은 약 36.5–37mm이므로 `0.037` (m 단위)이 맞습니다. r3f의 기본 단위는 미터입니다.
+- `Trail`의 `width`, `length`, `color` 변경은 내부 buffer를 재할당하니 React state로 동적 변경 금지.
+
+---
+
+## 6. 예측 궤적 컴포넌트 (IMU 단독 모드용)
+
+### 6-1. `src/components/TrajectoryLine.tsx`
+
+`predictedPath`는 백엔드가 가끔 한 번씩만 푸시하므로, 매 프레임 폴링 대신 zustand의 **transient subscribe**로 참조 변경 시에만 React state를 갱신합니다.
+
+```tsx
+import { useEffect, useMemo, useState } from "react";
+import { Line } from "@react-three/drei";
+import { useBallStore } from "../stores/ballStore";
+import { pathToThree } from "../utils/coordTransform";
+import type { Vec3 } from "../types/ball";
+
+export function TrajectoryLine() {
+  const [path, setPath] = useState<Vec3[] | null>(null);
+
+  useEffect(() => {
+    // 참조가 바뀔 때만 listener 호출 → 60Hz로 와도 안전
+    return useBallStore.subscribe(
+      (s) => s.predictedPath,
+      (current) => setPath(current),
+    );
+  }, []);
+
+  const points = useMemo(() => pathToThree(path), [path]);
+  if (points.length < 2) return null;
+
+  return (
+    <Line
+      points={points}
+      color="#888888"
+      lineWidth={2}
+      dashed
+      dashScale={20}
+      dashSize={0.1}
+      gapSize={0.05}
+    />
+  );
+}
+```
+
+> **R3F 노트:** 웹캠 모드에서는 `P` 메시지가 안 오므로 path가 `null`로 유지되어 자동으로 null을 리턴합니다.
+>
+> 만약 path가 더 자주(매 프레임 수준) 갱신되는 운영 시나리오가 생기면 `useMemo`로 매번 새 Vector3 배열을 만드는 비용이 부담스러워집니다. 그땐 `BufferGeometry`를 ref로 잡고 `setFromPoints` 또는 attribute mutation으로 옮기세요.
+
+---
+
+## 7. 야구장 환경
+
+### 7-1. `src/components/Field.tsx`
+
+```tsx
+import { Grid } from "@react-three/drei";
+
+export function Field() {
+  return (
+    <>
+      {/* 지면 */}
+      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0, 0]} receiveShadow>
+        <planeGeometry args={[30, 30]} />
+        <meshStandardMaterial color="#4a7c2f" />
+      </mesh>
+
+      {/* 격자 (참고용) */}
+      <Grid
+        args={[30, 30]}
+        cellSize={1}
+        cellThickness={0.5}
+        cellColor="#6f6f6f"
+        sectionSize={5}
+        sectionThickness={1}
+        sectionColor="#9d4b4b"
+        fadeDistance={30}
+        fadeStrength={1}
+        followCamera={false}
+        infiniteGrid={false}
+      />
+
+      {/* 던지는 사람 위치 마커 */}
+      <mesh position={[0, 0.01, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+        <circleGeometry args={[0.3, 32]} />
+        <meshBasicMaterial color="white" />
+      </mesh>
+    </>
+  );
+}
+```
+
+---
+
+## 8. 3D 씬 조립
+
+### 8-1. `src/components/Scene.tsx`
+
+```tsx
+import { Canvas } from "@react-three/fiber";
+import { OrbitControls, PerspectiveCamera } from "@react-three/drei";
+import { Ball } from "./Ball";
+import { TrajectoryLine } from "./TrajectoryLine";
+import { Field } from "./Field";
+
+export function Scene() {
+  return (
+    <Canvas shadows>
+      {/* 카메라 (던지는 사람 옆에서 비행 방향을 비스듬히) */}
+      <PerspectiveCamera makeDefault position={[-3, 3, 5]} fov={50} />
+      <OrbitControls target={[5, 1, 0]} />
+
+      {/* 조명 */}
+      <ambientLight intensity={0.5} />
+      <directionalLight
+        position={[10, 15, 5]}
+        intensity={1}
+        castShadow
+        shadow-mapSize={[2048, 2048]}
+      />
+
+      {/* 환경 */}
+      <Field />
+
+      {/* 공 + 궤적 */}
+      <Ball />
+      <TrajectoryLine />
+
+      {/* 배경 */}
+      <color attach="background" args={["#87ceeb"]} />
+    </Canvas>
+  );
+}
+```
+
+---
+
+## 9. UI 패널 (Tailwind v4 + zustand selector)
+
+UI 필드는 WebSocket 핸들러에서 10Hz로 throttle된 채 store에 들어오므로, **별도 useEffect interval 폴링이 필요 없습니다.** selector를 그대로 써도 안전합니다.
+
+### 9-1. `src/components/UIPanel.tsx`
+
+```tsx
+import { useBallStore } from "../stores/ballStore";
+import type { BallState } from "../types/ball";
+
+const STATE_STYLES: Record<BallState, string> = {
+  READY: "bg-state-ready",
+  FLYING: "bg-state-flying",
+  IMPACT: "bg-state-impact",
+};
+
+export function UIPanel() {
+  const state = useBallStore((s) => s.state);
+  const speed = useBallStore((s) => s.speed);
+  const rpm = useBallStore((s) => s.rpm);
+
+  return (
+    <div className="absolute top-5 left-5 z-10 flex flex-col gap-4 rounded-xl bg-black/60 p-5 font-sans text-white">
+      <div
+        className={`rounded-full px-4 py-2 text-center text-sm font-bold ${STATE_STYLES[state]}`}
+      >
+        {state}
+      </div>
+
+      <Metric label="SPEED" value={speed.toFixed(1)} unit="km/h" />
+      <Metric label="RPM" value={Math.round(rpm).toString()} unit="rpm" />
+    </div>
+  );
+}
+
+function Metric({
+  label,
+  value,
+  unit,
+}: {
+  label: string;
+  value: string;
+  unit: string;
+}) {
+  return (
+    <div className="flex items-baseline gap-2">
+      <div className="min-w-[60px] text-xs text-neutral-400">{label}</div>
+      <div className="text-3xl font-bold tabular-nums">{value}</div>
+      <div className="text-sm text-neutral-400">{unit}</div>
+    </div>
+  );
+}
+```
+
+> **Tailwind v4 메모:** `bg-state-ready`, `bg-state-flying`, `bg-state-impact`는 1-5의 `@theme` 변수에서 **자동 생성된 클래스**입니다. v4는 `--color-*` 토큰이 곧바로 `bg-*`, `text-*` 등 모든 색상 유틸리티로 노출됩니다. v3처럼
+> `theme.extend.colors`를 따로 등록할 필요가 없습니다.
+
+---
+
+## 10. 최상위 App
+
+### 10-1. `src/App.tsx`
+
+```tsx
+import { Scene } from "./components/Scene";
+import { UIPanel } from "./components/UIPanel";
+import { useBallSocket } from "./hooks/useBallSocket";
+
+function App() {
+  useBallSocket(); // WebSocket 연결 시작
+
+  return (
+    <div className="relative h-screen w-screen overflow-hidden">
+      <Scene />
+      <UIPanel />
+    </div>
+  );
+}
+
+export default App;
+```
+
+### 10-2. `src/main.tsx`
+
+```tsx
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { BrowserRouter } from "react-router-dom";
+import "./index.css";
+import App from "./App";
+
+const queryClient = new QueryClient();
+
+createRoot(document.getElementById("root")!).render(
+  <BrowserRouter>
+    <QueryClientProvider client={queryClient}>
+      <App />
+    </QueryClientProvider>
+  </BrowserRouter>,
+);
+```
+
+> **메모:** 별도 `App.css`는 더 이상 필요 없습니다. reset/레이아웃은 Tailwind preflight + `index.css`의 `html, body, #root` 규칙이 처리합니다.
+
+---
+
+## 11. 실행 및 개발 순서
+
+### 11-1. 1주차: 목업으로 풀스택 동작 확인
+
+```bash
+# 1. 목업 서버 실행 (00_DATA_PROTOCOL.md 섹션 9의 코드)
+python mock_server.py
+
+# 2. 프론트엔드 실행
+bun dev
+# http://localhost:5173 접속
+```
+
+이 단계에서:
+
+- 좌표계 변환이 맞는지 확인
+- Quaternion 회전이 정확한지 확인
+- Trail이 자연스러운지 확인
+- UI 패널이 잘 갱신되는지 확인
+
+### 11-2. 2~3주차: 시각 효과 완성
+
+- 다양한 카메라 각도 (1인칭, 3인칭, 측면)
+- 상태별 시각 효과 (FLYING 시 색상 변화, IMPACT 시 파편 효과 등)
+- 슬로모션 리플레이 (선택)
+
+### 11-3. 4주차 이후: 실제 백엔드와 통합
+
+WebSocket URL만 바꿔 연결합니다. 통신 규약을 잘 지켰다면 통합 자체는 빠릅니다.
+
+### 11-4. 빌드 / 미리보기
+
+```bash
+bun run build      # tsc -b && vite build
+bun run preview    # 빌드 결과 미리보기
+```
+
+---
+
+## 12. 디버깅 팁
+
+### 12-1. WebSocket 메시지 모니터링
+
+브라우저 DevTools → Network → WS 탭에서 들어오는 메시지를 직접 확인할 수 있습니다.
+
+### 12-2. 받은 좌표를 그대로 출력
+
+```tsx
+useFrame(() => {
+  const { position, quaternion } = useBallStore.getState();
+  console.log("Pos:", position, "Quat:", quaternion);
+});
+```
+
+> **주의:** 60Hz `console.log`는 성능 저하를 일으키므로 디버깅 후 반드시 제거하세요.
+
+### 12-3. 좌표축 시각화
+
+씬에 `<axesHelper args={[2]} />`를 추가하면 X(빨강)/Y(초록)/Z(파랑) 축이 보입니다. 좌표 변환 검증에 매우 유용합니다.
+
+```tsx
+<Canvas shadows>
+  {/* ... */}
+  <axesHelper args={[2]} /> {/* 임시 */}
+</Canvas>
+```
+
+### 12-4. zustand store를 콘솔에서 직접 보기
+
+```ts
+// 디버그 모드에서만 활성화
+if (import.meta.env.DEV) {
+  (window as unknown as { __ball: typeof useBallStore }).__ball = useBallStore;
+}
+```
+
+브라우저 콘솔에서 `__ball.getState()`로 현재 store 스냅샷을 볼 수 있습니다.
+
+---
+
+## 13. 흔한 함정과 해결법
+
+| 증상                                      | 원인 / 해결                                                                                            |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 공이 회전하지 않거나 이상한 방향으로 회전 | Quaternion 순서 확인 (`(x,y,z,w)`), 좌표계 변환 시 Y/Z swap 누락                                       |
+| 공이 화면에서 안 보임                     | 카메라 위치 확인, 좌표 변환 부호 오류로 공이 화면 뒤로 가있을 수 있음                                  |
+| 위치가 점프하듯 움직임                    | `lerp` 보간 누락, 또는 보간 계수가 너무 큼                                                             |
+| 화면이 60Hz로 끊김                        | `useFrame` 안에서 selector(`useBallStore(s=>...)`)를 쓰고 있음 → `getState()`로 변경                   |
+| UI 패널이 60Hz 깜빡임                     | WebSocket 핸들러에서 `setUiTelemetry`를 throttle 안 하고 있음                                          |
+| Trail이 안 보임                           | `<Trail>` 컴포넌트로 mesh를 감쌌는지 확인                                                              |
+| WebSocket 자꾸 끊김                       | 백엔드 측 timeout 설정 확인, 재연결 로직 추가                                                          |
+| Tailwind 클래스가 안 먹힘                 | `index.css`에 `@import "tailwindcss";` 있는지, `vite.config.ts`에 `tailwindcss()` 플러그인 있는지 확인 |
+| `@theme` 변수가 자동 클래스로 변환 안 됨  | v4 정식 문법(`--color-foo`)인지 확인, v3의 `theme.extend.colors` 방식은 무시됨                         |
+
+---
+
+## 14. 추가 발전 아이디어
+
+1. **슬로모션 리플레이** — IMPACT 직후 자동으로 슬로 재생 (store에 history 버퍼 추가)
+2. **여러 던지기 비교** — 이전 던지기 궤적을 흐리게 남겨 비교
+3. **회전축 화살표 시각화** — 공 옆에 회전축을 `<arrowHelper>`로 표시
+4. **점수 시스템** — 목표 지점을 두고 명중 시 시각 효과
+5. **다중 카메라 뷰** — drei `<View>` 컴포넌트로 측면 뷰 Picture-in-Picture
+6. **데이터 기록 및 그래프** — 던지기 후 속도/RPM 그래프 표시 (react-query로 백엔드 history fetch)
+
+---
+
+## 15. 백엔드 방식이 바뀌어도 영향 없는 이유 (재확인)
+
+| 변경 사항                                | 프론트엔드 영향                                   |
+| ---------------------------------------- | ------------------------------------------------- |
+| 백엔드를 웹캠 방식에서 IMU 단독으로 전환 | **0줄 변경** (Path Preview만 추가 표시됨)         |
+| HSV 임계값 조정                          | 영향 없음                                         |
+| 카메라 캘리브레이션 변경                 | 영향 없음                                         |
+| 시뮬레이션 파라미터 튜닝                 | 영향 없음                                         |
+| 통신 규약(CSV 필드 순서) 변경            | **반드시 동기 변경 필요** (그래서 절대 변경 금지) |
+
+**프론트엔드는 백엔드 내부 구현을 몰라도 됩니다.** 그저 `00_DATA_PROTOCOL.md`에 약속된 형식의 데이터가 들어오면 그대로 시각화할 뿐입니다.
