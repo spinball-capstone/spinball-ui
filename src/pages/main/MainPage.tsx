@@ -32,12 +32,26 @@ export default function MainPage() {
   const [view, setView] = useState<ViewMode>("side");
   const speed = useBallStore((s) => s.speed);
   const rpm = useBallStore((s) => s.rpm);
-  const [releasePoint, setReleasePoint] = useState(0);
-  const [movementCm, setMovementCm] = useState(0);
+  const [releasePoint, setReleasePoint] = useState(() => {
+    const s = useBallStore.getState();
+    return s.state === "FLYING" ? s.position.z : 0;
+  });
+  const [movementCm, setMovementCm] = useState(() => {
+    const s = useBallStore.getState();
+    return s.state === "FLYING" ? Math.abs(s.position.y) * 100 : 0;
+  });
 
   useEffect(() => {
     let isFlying = false;
     let maxAbsY = 0;
+
+    // 마운트 시점 closure 변수 동기화 (setState 초기값은 위 useState lazy init에서 처리)
+    // router 이동·백엔드 전역 WebSocket 등으로 비행 중간에 mount된 경우를 대비
+    const initial = useBallStore.getState();
+    if (initial.state === "FLYING") {
+      isFlying = true;
+      maxAbsY = Math.abs(initial.position.y);
+    }
 
     const unsubState = useBallStore.subscribe(
       (s) => s.state,
