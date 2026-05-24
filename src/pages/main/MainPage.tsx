@@ -90,7 +90,7 @@ export default function MainPage() {
       className="relative h-screen w-screen overflow-hidden bg-cover bg-bottom"
       style={{ backgroundImage: `url('/images/stadium-${view}.png')` }}
     >
-      <div className="absolute inset-y-0 left-0 right-80">
+      <div className="absolute inset-0">
         <Scene view={view} />
       </div>
 
