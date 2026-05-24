@@ -28,7 +28,7 @@ function generateCsv(elapsedSec: number): string {
   if (t < READY_S + FLYING_S) {
     const ft = t - READY_S;
     const x = V0 * Math.cos(ANGLE_RAD) * ft;
-    const y = 0.05 * Math.sin(ft * 8);
+    const y = 0.2 * Math.sin(ft * 2);
     const z = Math.max(
       0,
       RELEASE_HEIGHT + V0 * Math.sin(ANGLE_RAD) * ft - 0.5 * GRAVITY * ft * ft,
