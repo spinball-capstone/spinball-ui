@@ -1,5 +1,8 @@
 export default function Ball() {
-  // TODO: ballStore에서 position/quaternion을 getState()로 읽어
-  // useFrame에서 lerp/slerp 보간
-  return null;
+  return (
+    <mesh position={[-0.8, 3.8, -2]}>
+      <sphereGeometry args={[0.08, 32, 32]} />
+      <meshStandardMaterial color="white" roughness={0.6} />
+    </mesh>
+  );
 }
