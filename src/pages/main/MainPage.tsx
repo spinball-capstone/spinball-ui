@@ -7,6 +7,8 @@ import {
   ResponsiveContainer,
 } from "recharts";
 import Scene from "../../components/Scene";
+import { useMockBallStream } from "../../mocks/useMockBallStream";
+import { useBallStore } from "../../stores/ballStore";
 
 type ViewMode = "side" | "catcher";
 
@@ -26,14 +28,17 @@ const RPM_DUMMY = Array.from({ length: 28 }, (_, i) => ({
 }));
 
 export default function MainPage() {
+  useMockBallStream();
   const [view, setView] = useState<ViewMode>("side");
+  const speed = useBallStore((s) => s.speed);
+  const rpm = useBallStore((s) => s.rpm);
 
   return (
     <div
       className="relative h-screen w-screen overflow-hidden bg-cover bg-bottom"
       style={{ backgroundImage: `url('/images/stadium-${view}.png')` }}
     >
-      <div className="absolute inset-0">
+      <div className="absolute inset-y-0 left-0 right-80">
         <Scene view={view} />
       </div>
 
@@ -127,7 +132,7 @@ export default function MainPage() {
         <div className="rounded-lg bg-dashboard/70 p-4 text-white">
           <p className="mb-2 text-xs tracking-widest text-accent">● VELOCITY</p>
           <p className="text-3xl font-bold tabular-nums">
-            142 <span className="text-base font-normal">km/h</span>
+            {speed.toFixed(1)} <span className="text-base font-normal">km/h</span>
           </p>
           <div className="mt-2 h-12">
             <ResponsiveContainer width="100%" height={48} minWidth={0}>
@@ -202,7 +207,7 @@ export default function MainPage() {
       <section className="absolute bottom-6 left-8 z-10 w-96 rounded-lg bg-dashboard/70 p-6 text-white">
         <p className="text-sm text-white/80">회전수 (SPIN RPM)</p>
         <p className="mt-2 text-7xl font-bold leading-none tabular-nums">
-          2200
+          {Math.round(rpm)}
           <span className="ml-2 align-bottom text-2xl font-normal">RPM</span>
         </p>
         <div className="mt-3 h-12">
