@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -32,6 +32,58 @@ export default function MainPage() {
   const [view, setView] = useState<ViewMode>("side");
   const speed = useBallStore((s) => s.speed);
   const rpm = useBallStore((s) => s.rpm);
+  const [releasePoint, setReleasePoint] = useState(() => {
+    const s = useBallStore.getState();
+    return s.state === "FLYING" ? s.position.z : 0;
+  });
+  const [movementCm, setMovementCm] = useState(() => {
+    const s = useBallStore.getState();
+    return s.state === "FLYING" ? Math.abs(s.position.y) * 100 : 0;
+  });
+
+  useEffect(() => {
+    let isFlying = false;
+    let maxAbsY = 0;
+
+    // 마운트 시점 closure 변수 동기화 (setState 초기값은 위 useState lazy init에서 처리)
+    // router 이동·백엔드 전역 WebSocket 등으로 비행 중간에 mount된 경우를 대비
+    const initial = useBallStore.getState();
+    if (initial.state === "FLYING") {
+      isFlying = true;
+      maxAbsY = Math.abs(initial.position.y);
+    }
+
+    const unsubState = useBallStore.subscribe(
+      (s) => s.state,
+      (state) => {
+        if (state === "FLYING") {
+          setReleasePoint(useBallStore.getState().position.z);
+          maxAbsY = 0;
+          setMovementCm(0);
+          isFlying = true;
+        } else {
+          isFlying = false;
+        }
+      },
+    );
+
+    const unsubPos = useBallStore.subscribe(
+      (s) => s.position,
+      (pos) => {
+        if (!isFlying) return;
+        const absY = Math.abs(pos.y);
+        if (absY > maxAbsY) {
+          maxAbsY = absY;
+          setMovementCm(maxAbsY * 100);
+        }
+      },
+    );
+
+    return () => {
+      unsubState();
+      unsubPos();
+    };
+  }, []);
 
   return (
     <div
@@ -87,7 +139,8 @@ export default function MainPage() {
           <div className="flex items-end justify-between">
             <div>
               <p className="text-3xl font-bold tabular-nums">
-                1.82 <span className="text-base font-normal">m</span>
+                {releasePoint.toFixed(2)}{" "}
+                <span className="text-base font-normal">m</span>
               </p>
               <p className="text-[10px] tracking-widest text-accent">HEIGHT</p>
             </div>
@@ -152,7 +205,8 @@ export default function MainPage() {
         <div className="rounded-lg bg-dashboard/70 p-4 text-white">
           <p className="mb-2 text-xs tracking-widest text-accent">● MOVEMENT</p>
           <p className="text-3xl font-bold tabular-nums">
-            18.6 <span className="text-base font-normal">cm</span>
+            {movementCm.toFixed(1)}{" "}
+            <span className="text-base font-normal">cm</span>
           </p>
           <div className="mt-2 h-12">
             <ResponsiveContainer width="100%" height={48} minWidth={0}>
@@ -169,39 +223,6 @@ export default function MainPage() {
           </div>
         </div>
 
-        <div className="rounded-lg bg-dashboard/70 p-4 text-white">
-          <p className="mb-2 text-xs tracking-widest text-accent">● SPIN AXIS</p>
-          <div className="flex items-center justify-between">
-            <p className="text-3xl font-bold tabular-nums">01:45</p>
-            <svg viewBox="0 0 100 100" className="h-20 w-20">
-              <circle
-                cx="50"
-                cy="50"
-                r="40"
-                fill="none"
-                stroke="white"
-                strokeOpacity="0.25"
-              />
-              <circle
-                cx="50"
-                cy="50"
-                r="28"
-                fill="none"
-                stroke="white"
-                strokeOpacity="0.25"
-              />
-              <circle
-                cx="50"
-                cy="50"
-                r="16"
-                fill="none"
-                stroke="white"
-                strokeOpacity="0.25"
-              />
-              <circle cx="78" cy="42" r="6" fill="white" />
-            </svg>
-          </div>
-        </div>
       </aside>
 
       <section className="absolute bottom-6 left-8 z-10 w-96 rounded-lg bg-dashboard/70 p-6 text-white">
