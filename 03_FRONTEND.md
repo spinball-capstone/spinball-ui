@@ -11,6 +11,11 @@
 - [ ] 통신 규약 문서(`00_DATA_PROTOCOL.md`) 숙지
 - [ ] 백엔드 또는 목업 서버 준비 (개발 시 목업으로 시작 권장)
 
+> **시나리오 가정**: 본 가이드는 캡스톤 캐치볼(30~60 km/h) 시나리오 기준입니다.
+> - 백엔드 카메라가 30fps(DRGO WC720)인 경우, 속도는 "**비행 평균속도**"로 표시합니다 (순간 릴리즈속도 ❌).
+> - WebSocket 송신 자체는 60Hz 규약 그대로 유지되므로 프론트 핵심 구조는 변경 없음.
+> - 검증 방법(정적 격자·자유낙하·스피드건 등)은 `02_CAMERA_VALIDATION_GUIDE.md` §7~9 참조.
+
 ---
 
 ## 1. 프로젝트 초기 세팅
@@ -173,6 +178,10 @@ interface BallStore {
   speed: number;
   rpm: number;
 
+  // ── 재현성 검증용: 최근 5회 던지기의 궤적 (02 §8-⑥) ──
+  currentTrail: Vec3[];        // 진행 중 던지기의 누적 위치
+  history: Vec3[][];           // 완료된 과거 던지기 N개
+
   // ── actions ──
   setFastTelemetry: (data: { quaternion: Quat; position: Vec3 }) => void;
   setUiTelemetry: (data: {
@@ -181,10 +190,15 @@ interface BallStore {
     rpm: number;
   }) => void;
   setPredictedPath: (path: Vec3[] | null) => void;
+  appendTrailPoint: (p: Vec3) => void;
+  flushTrailToHistory: () => void;
+  clearHistory: () => void;
 }
 
+const MAX_HISTORY = 5;        // 흐리게 겹쳐 보일 최대 던지기 수
+
 export const useBallStore = create<BallStore>()(
-  subscribeWithSelector((set) => ({
+  subscribeWithSelector((set, get) => ({
     quaternion: { x: 0, y: 0, z: 0, w: 1 },
     position: { x: 0, y: 0, z: 0 },
     predictedPath: null,
@@ -193,9 +207,39 @@ export const useBallStore = create<BallStore>()(
     speed: 0,
     rpm: 0,
 
+    currentTrail: [],
+    history: [],
+
     setFastTelemetry: (data) => set(data),
     setUiTelemetry: (data) => set(data),
     setPredictedPath: (path) => set({ predictedPath: path }),
+
+    appendTrailPoint: (p) => {
+      const t = get().currentTrail;
+      // 동일점·과도 누적 방지
+      if (t.length > 0) {
+        const last = t[t.length - 1];
+        const d2 = (p.x - last.x) ** 2 + (p.y - last.y) ** 2 + (p.z - last.z) ** 2;
+        if (d2 < 1e-4) return;       // 1cm 미만 이동 무시
+      }
+      if (t.length >= 200) return;    // 안전장치
+      set({ currentTrail: [...t, p] });
+    },
+
+    flushTrailToHistory: () => {
+      const t = get().currentTrail;
+      if (t.length < 2) {
+        set({ currentTrail: [] });
+        return;
+      }
+      const h = get().history;
+      set({
+        history: [...h, t].slice(-MAX_HISTORY),
+        currentTrail: [],
+      });
+    },
+
+    clearHistory: () => set({ history: [], currentTrail: [] }),
   })),
 );
 ```
@@ -255,19 +299,32 @@ function parseMessage(
 
   if (type === "T") {
     const [, state, speed, rpm, qx, qy, qz, qw, x, y, z] = parts;
+    const store = useBallStore.getState();
+    const prevState = store.state;
+    const stateNext = state as BallState;
+    const pos = { x: +x, y: +y, z: +z };
 
     // 매 프레임 핫패스 — 항상 갱신 (selector 구독자 없음 → 리렌더 0)
-    useBallStore.getState().setFastTelemetry({
+    store.setFastTelemetry({
       quaternion: { x: +qx, y: +qy, z: +qz, w: +qw },
-      position: { x: +x, y: +y, z: +z },
+      position: pos,
     });
+
+    // 재현성 검증용 trail 누적 (FLYING 동안만)
+    if (stateNext === "FLYING") {
+      store.appendTrailPoint(pos);
+    }
+    // IMPACT 진입 시 → 직전 trail을 history로 flush
+    if (prevState === "FLYING" && stateNext === "IMPACT") {
+      store.flushTrailToHistory();
+    }
 
     // UI는 10Hz로 throttle (selector 구독자 있음)
     const now = performance.now();
     if (now - lastUiUpdate.current >= UI_THROTTLE_MS) {
       lastUiUpdate.current = now;
-      useBallStore.getState().setUiTelemetry({
-        state: state as BallState,
+      store.setUiTelemetry({
+        state: stateNext,
         speed: +speed,
         rpm: +rpm,
       });
@@ -488,8 +545,15 @@ import { OrbitControls, PerspectiveCamera } from "@react-three/drei";
 import { Ball } from "./Ball";
 import { TrajectoryLine } from "./TrajectoryLine";
 import { Field } from "./Field";
+import { CalibrationMarkers } from "./CalibrationMarkers";
+import { HistoryTrails } from "./HistoryTrails";
 
-export function Scene() {
+interface SceneProps {
+  showMarkers?: boolean;
+  showHistory?: boolean;
+}
+
+export function Scene({ showMarkers = false, showHistory = false }: SceneProps) {
   return (
     <Canvas shadows>
       {/* 카메라 (던지는 사람 옆에서 비행 방향을 비스듬히) */}
@@ -511,6 +575,10 @@ export function Scene() {
       {/* 공 + 궤적 */}
       <Ball />
       <TrajectoryLine />
+
+      {/* 검증 도구 (개발/검증 모드에서만) */}
+      {showMarkers && <CalibrationMarkers />}
+      {showHistory && <HistoryTrails />}
 
       {/* 배경 */}
       <color attach="background" args={["#87ceeb"]} />
@@ -550,7 +618,7 @@ export function UIPanel() {
         {state}
       </div>
 
-      <Metric label="SPEED" value={speed.toFixed(1)} unit="km/h" />
+      <Metric label="AVG SPEED" value={speed.toFixed(1)} unit="km/h" />
       <Metric label="RPM" value={Math.round(rpm).toString()} unit="rpm" />
     </div>
   );
@@ -578,6 +646,165 @@ function Metric({
 > **Tailwind v4 메모:** `bg-state-ready`, `bg-state-flying`, `bg-state-impact`는 1-5의 `@theme` 변수에서 **자동 생성된 클래스**입니다. v4는 `--color-*` 토큰이 곧바로 `bg-*`, `text-*` 등 모든 색상 유틸리티로 노출됩니다. v3처럼
 > `theme.extend.colors`를 따로 등록할 필요가 없습니다.
 
+> **속도 라벨 메모 (30fps 백엔드 대응)**:
+> - 30fps 카메라(DRGO WC720)에선 릴리즈 직후 50ms 내 프레임이 1~2장 → 순간 릴리즈속도 추정 불가
+> - 따라서 `speed` 필드는 백엔드에서 **비행 중반 평활화 평균값**으로 계산됨 (`01 §4-1` 의 `POS_SMOOTH_WINDOW`)
+> - UI 라벨도 "SPEED" → "AVG SPEED"로 명시해 발표 시 의미 혼선 방지
+
+---
+
+## 🔬 검증 도구 컴포넌트
+
+`02_CAMERA_VALIDATION_GUIDE.md` §8의 UI 정확성 증명을 프론트엔드에 구현하기 위한 컴포넌트 3종.
+**개발 빌드(`import.meta.env.DEV`)에서만 활성화**, 발표 시 토글 가능.
+
+### V-1. 디버그 오버레이 — `src/components/DebugOverlay.tsx`
+
+raw 좌표·쿼터니언을 화면 우측 하단에 출력해 스피드건·실측과 즉석 비교.
+(`02 §8-③ Raw Value Overlay` 대응)
+
+```tsx
+import { useEffect, useState } from "react";
+import { useBallStore } from "../stores/ballStore";
+
+export function DebugOverlay() {
+  // 10Hz로 자기 자신만 리렌더 (다른 컴포넌트에 영향 X)
+  const [, force] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => force((t) => t + 1), 100);
+    return () => clearInterval(id);
+  }, []);
+
+  const s = useBallStore.getState();
+
+  return (
+    <div className="absolute right-5 bottom-5 z-10 rounded-lg bg-black/70 p-3 font-mono text-xs leading-relaxed text-green-300">
+      <div>state: {s.state}</div>
+      <div>
+        pos: ({s.position.x.toFixed(3)}, {s.position.y.toFixed(3)}, {s.position.z.toFixed(3)}) m
+      </div>
+      <div>
+        quat: ({s.quaternion.x.toFixed(3)}, {s.quaternion.y.toFixed(3)},{" "}
+        {s.quaternion.z.toFixed(3)}, {s.quaternion.w.toFixed(3)})
+      </div>
+      <div>
+        speed: {s.speed.toFixed(2)} km/h · rpm: {Math.round(s.rpm)}
+      </div>
+      <div>history: {s.history.length} throws · trail: {s.currentTrail.length} pts</div>
+    </div>
+  );
+}
+```
+
+### V-2. 좌표계 시각 마커 — `src/components/CalibrationMarkers.tsx`
+
+3D 씬의 좌표가 실제 공간 좌표와 일치하는지 시각 검증.
+(`02 §8-② Coordinate Sanity Check` 대응)
+
+```tsx
+export function CalibrationMarkers() {
+  return (
+    <group>
+      {/* 원점 XYZ 축 (X=빨강, Y=초록, Z=파랑) */}
+      <axesHelper args={[1]} />
+
+      {/* 1m 간격 격자 마커 — 25점 (Z=0 평면) */}
+      {[-1, -0.5, 0, 0.5, 1].flatMap((x) =>
+        [-1, -0.5, 0, 0.5, 1].map((z) => (
+          <mesh key={`${x},${z}`} position={[x, 0.01, z]}>
+            <sphereGeometry args={[0.015, 8, 8]} />
+            <meshBasicMaterial color="yellow" />
+          </mesh>
+        )),
+      )}
+
+      {/* 1m 높이 기준선 */}
+      <mesh position={[0, 1.0, 0]}>
+        <boxGeometry args={[0.1, 0.005, 0.1]} />
+        <meshBasicMaterial color="cyan" />
+      </mesh>
+    </group>
+  );
+}
+```
+
+> **검증 절차**: 실측 격자 마커(테이프) 위에 공을 놓고 UI에 노란 점과 일치하는지 확인 → 좌표계 OK.
+
+### V-3. 재현성 비교 trail — `src/components/HistoryTrails.tsx`
+
+이전 5회 던지기 궤적을 흐리게 겹쳐 렌더. (`02 §8-⑥ Repeatability`)
+
+```tsx
+import { useEffect, useState } from "react";
+import { Line } from "@react-three/drei";
+import { useBallStore } from "../stores/ballStore";
+import { pathToThree } from "../utils/coordTransform";
+import type { Vec3 } from "../types/ball";
+
+export function HistoryTrails() {
+  const [history, setHistory] = useState<Vec3[][]>([]);
+
+  useEffect(() => {
+    return useBallStore.subscribe(
+      (s) => s.history,
+      (h) => setHistory(h),
+    );
+  }, []);
+
+  return (
+    <>
+      {history.map((path, i) => {
+        const points = pathToThree(path);
+        if (points.length < 2) return null;
+        // 오래된 것일수록 더 흐리게 (i=0이 가장 오래된 던지기)
+        const opacity = 0.15 + (0.3 * (i + 1)) / history.length;
+        return (
+          <Line
+            key={i}
+            points={points}
+            color="#ffaa00"
+            lineWidth={1}
+            transparent
+            opacity={opacity}
+          />
+        );
+      })}
+    </>
+  );
+}
+```
+
+> **사용**: `IMPACT` 진입 시 자동으로 `flushTrailToHistory()` 호출됨 (3-1 useBallSocket).
+> 같은 위치·폼으로 5회 던지면 다섯 궤적이 거의 같은 다발로 보여야 합니다.
+
+### V-4. 키보드 토글 훅 (선택) — `src/hooks/useValidationToggles.ts`
+
+```ts
+import { useEffect, useState } from "react";
+import { useBallStore } from "../stores/ballStore";
+
+export function useValidationToggles() {
+  const [showDebug, setShowDebug] = useState(true);
+  const [showMarkers, setShowMarkers] = useState(true);
+  const [showHistory, setShowHistory] = useState(true);
+
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (e.key === "d") setShowDebug((v) => !v);
+      if (e.key === "m") setShowMarkers((v) => !v);
+      if (e.key === "h") setShowHistory((v) => !v);
+      if (e.key === "c") useBallStore.getState().clearHistory();
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
+
+  return { showDebug, showMarkers, showHistory };
+}
+```
+
+키보드 단축키: `D`(오버레이) · `M`(마커) · `H`(히스토리) · `C`(히스토리 초기화)
+
 ---
 
 ## 10. 최상위 App
@@ -587,21 +814,32 @@ function Metric({
 ```tsx
 import { Scene } from "./components/Scene";
 import { UIPanel } from "./components/UIPanel";
+import { DebugOverlay } from "./components/DebugOverlay";
 import { useBallSocket } from "./hooks/useBallSocket";
+import { useValidationToggles } from "./hooks/useValidationToggles";
 
 function App() {
   useBallSocket(); // WebSocket 연결 시작
+  const { showDebug, showMarkers, showHistory } = useValidationToggles();
 
   return (
     <div className="relative h-screen w-screen overflow-hidden">
-      <Scene />
+      <Scene showMarkers={showMarkers} showHistory={showHistory} />
       <UIPanel />
+      {/* 검증 도구: 개발 빌드에서만 표시. 키 D/M/H로 토글 */}
+      {import.meta.env.DEV && showDebug && <DebugOverlay />}
     </div>
   );
 }
 
 export default App;
 ```
+
+> **검증 모드 사용법**:
+> - `D` 키: 우측 하단 raw 값 오버레이 (스피드건·실측 즉석 비교)
+> - `M` 키: 3D 씬의 좌표계 마커 + 1m 격자점
+> - `H` 키: 최근 5회 던지기 trail 흐리게 겹침 (재현성 확인)
+> - `C` 키: 히스토리 초기화
 
 ### 10-2. `src/main.tsx`
 
@@ -652,6 +890,18 @@ bun dev
 - 다양한 카메라 각도 (1인칭, 3인칭, 측면)
 - 상태별 시각 효과 (FLYING 시 색상 변화, IMPACT 시 파편 효과 등)
 - 슬로모션 리플레이 (선택)
+
+### 11-2.5. 측정·UI 데이터 검증 (2~3주차 병행)
+
+`02_CAMERA_VALIDATION_GUIDE.md` §7~9의 ground truth 시험과 검증 도구를 함께 굴려 정확성 증명:
+
+| 검증 항목 | 사용 도구 (이 문서 §검증 도구) | 02 가이드 참조 |
+|---|---|---|
+| 좌표계 일치 (실측 격자 ↔ UI) | `M` 키 → CalibrationMarkers | §8-② |
+| 합성 데이터 주입 (수식 ↔ 렌더 일치) | 목업 서버 시나리오 + `D` 키 DebugOverlay | §8-① |
+| 데이터 무결성 (백엔드 송신 ↔ 프론트 표시) | `D` 키 DebugOverlay | §8-③ + §8-⑦ |
+| 재현성 (같은 폼 5회 → 같은 다발) | `H` 키 HistoryTrails | §8-⑥ |
+| 외부 카메라 사이드바이사이드 | OBS 화면 캡처 + 휴대폰 슬로모 | §8-④ |
 
 ### 11-3. 4주차 이후: 실제 백엔드와 통합
 
@@ -720,17 +970,23 @@ if (import.meta.env.DEV) {
 | WebSocket 자꾸 끊김                       | 백엔드 측 timeout 설정 확인, 재연결 로직 추가                                                          |
 | Tailwind 클래스가 안 먹힘                 | `index.css`에 `@import "tailwindcss";` 있는지, `vite.config.ts`에 `tailwindcss()` 플러그인 있는지 확인 |
 | `@theme` 변수가 자동 클래스로 변환 안 됨  | v4 정식 문법(`--color-foo`)인지 확인, v3의 `theme.extend.colors` 방식은 무시됨                         |
+| **공이 끊겨 보임 (점프하듯)**             | 백엔드 위치 데이터가 30Hz라 lerp가 따라가지 못함. `Ball.tsx`의 `delta * 15`를 `delta * 10`으로 낮춰 더 부드럽게 |
+| 표시 속도가 스피드건 실측보다 낮음        | "AVG SPEED"는 비행 중반 평균값. 순간 릴리즈속도가 아님을 발표에서 명시                                  |
+| DebugOverlay가 안 보임                    | `import.meta.env.DEV` 조건. 프로덕션 빌드에서는 의도적으로 숨김. `D` 키 토글 확인                       |
+| HistoryTrails가 안 생김                   | IMPACT 상태 진입이 안 됐을 가능성. 백엔드 `ACC_IMPACT_THRESHOLD` 또는 mock 서버 시나리오 확인           |
+| 마커 좌표가 실측과 안 맞음                | 좌표계 변환 부호 확인 (`coordTransform.ts`). 백엔드 z-up ↔ Three.js y-up 매핑 검증                     |
 
 ---
 
 ## 14. 추가 발전 아이디어
 
-1. **슬로모션 리플레이** — IMPACT 직후 자동으로 슬로 재생 (store에 history 버퍼 추가)
-2. **여러 던지기 비교** — 이전 던지기 궤적을 흐리게 남겨 비교
-3. **회전축 화살표 시각화** — 공 옆에 회전축을 `<arrowHelper>`로 표시
-4. **점수 시스템** — 목표 지점을 두고 명중 시 시각 효과
-5. **다중 카메라 뷰** — drei `<View>` 컴포넌트로 측면 뷰 Picture-in-Picture
-6. **데이터 기록 및 그래프** — 던지기 후 속도/RPM 그래프 표시 (react-query로 백엔드 history fetch)
+1. **슬로모션 리플레이** — IMPACT 직후 자동으로 슬로 재생 (`currentTrail` 재생 활용)
+2. **회전축 화살표 시각화** — 공 옆에 회전축을 `<arrowHelper>`로 표시
+3. **점수 시스템** — 목표 지점을 두고 명중 시 시각 효과
+4. **다중 카메라 뷰** — drei `<View>` 컴포넌트로 측면 뷰 Picture-in-Picture
+5. **데이터 기록 및 그래프** — 던지기 후 속도/RPM 그래프 표시 (react-query로 백엔드 history fetch)
+
+> "여러 던지기 비교"는 이제 §검증 도구의 `HistoryTrails`로 기본 구현되어 있습니다.
 
 ---
 
