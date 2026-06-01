@@ -7,7 +7,7 @@ import {
   ResponsiveContainer,
 } from "recharts";
 import Scene from "../../components/Scene";
-import { useMockBallStream } from "../../mocks/useMockBallStream";
+import { useBallSocket } from "../../hooks/useBallSocket";
 import { useBallStore } from "../../stores/ballStore";
 
 type ViewMode = "side" | "catcher";
@@ -28,7 +28,7 @@ const RPM_DUMMY = Array.from({ length: 28 }, (_, i) => ({
 }));
 
 export default function MainPage() {
-  useMockBallStream();
+  useBallSocket();
   const [view, setView] = useState<ViewMode>("side");
   const speed = useBallStore((s) => s.speed);
   const rpm = useBallStore((s) => s.rpm);
