@@ -67,15 +67,19 @@ trackball/
       ├── components/
       │   ├── Scene.tsx                 # <Canvas> 씬 전체
       │   ├── Ball.tsx                  # 공 메시 + 회전/위치 적용
-      │   ├── TrajectoryLine.tsx        # 예측 궤적 점선
-      │   ├── Field.tsx                 # 야구장 환경
-      │   └── UIPanel.tsx               # 속도/RPM/상태 표시 (Tailwind)
+      │   ├── TrajectoryLine.tsx        # 예측 궤적 점선 (FLYING 진입 시 위치 미분으로 산출)
+      │   ├── Field.tsx                 # 야구장 환경 (현재 미사용 — 배경 PNG 대체)
+      │   ├── UIPanel.tsx               # 속도/RPM/상태 표시 (top-left, 선택 마운트)
+      │   ├── DebugOverlay.tsx          # raw pos/quat 표시 (DEV, 'D' 키 토글)
+      │   ├── CalibrationMarkers.tsx    # 1m 격자 25점 + XYZ 축 ('M' 키)
+      │   └── HistoryTrails.tsx         # 이전 5회 trail ('H' 키)
       ├── hooks/
-      │   └── useBallSocket.ts          # WebSocket 연결 및 데이터 수신
+      │   ├── useBallSocket.ts          # WebSocket 연결 및 데이터 수신
+      │   └── useValidationToggles.ts   # D/M/H/C 키 핸들러
       ├── stores/
-      │   └── ballStore.ts              # zustand 전역 데이터 저장소
+      │   └── ballStore.ts              # zustand 전역 (telemetry + trail/history)
       ├── utils/
-      │   └── coordTransform.ts         # 좌표계 변환 헬퍼
+      │   └── coordTransform.ts         # 좌표계 변환 + VISUAL_SCALE
       └── types/
           └── ball.ts                   # 공통 타입 (BallState, Vec3, Quat)
 ```
@@ -103,25 +107,23 @@ v4는 **CSS-only 설정이 기본**입니다. v3의 `@tailwind base; components;
 ```css
 @import "tailwindcss";
 
-/* 테마 토큰 — v3의 theme.extend 자리 */
 @theme {
-  --color-brand: #ffaa00;
-  --color-state-ready: #555555;
-  --color-state-flying: #ff8800;
-  --color-state-impact: #ff0044;
+  --color-dashboard: #001127;
+  --color-accent: #0a76f2;
+  --font-pretendard: "Pretendard", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
 }
 
-/* 캔버스 풀스크린 처리 */
 html,
 body,
 #root {
   width: 100%;
   height: 100%;
   overflow: hidden;
+  font-family: var(--font-pretendard);
 }
 ```
 
-> **메모:** `--color-*` 토큰은 자동으로 `bg-*`, `text-*` 등 모든 색상 유틸리티로 노출됩니다. v3처럼 `theme.extend.colors`를 따로 등록하거나 `@config` 지시어로 JS config를 끌어올 필요가 없습니다.
+> **메모:** `--color-*` 토큰은 자동으로 `bg-*`, `text-*` 등 모든 색상 유틸리티로 노출됩니다 — `bg-dashboard`, `text-accent` 형태. UIPanel·DebugOverlay·기존 dashboard 카드 모두 이 두 토큰만 사용 (state별 색상 차별화는 의도적으로 안 함 — 최소주의).
 
 ---
 
@@ -354,24 +356,43 @@ function parseMessage(
 import * as THREE from "three";
 import type { Vec3, Quat } from "../types/ball";
 
-/** 백엔드 (Z-up) → Three.js (Y-up) 위치 변환 */
+// 시각용 강조 스케일 — 백엔드 실측 데이터(m)를 화면에 크게 보이게 확대
+// 카드의 RELEASE POINT/AVG SPEED 등 표시는 원시 데이터 그대로 사용 (정확)
+const VISUAL_SCALE_H = 1.2; // 수평 (캐치볼 비행 11.6m → 13.9m 시각, 우측 패널 전)
+const VISUAL_SCALE_V = 2.0; // 수직 (release 1.5m → 3.0m, peak 2.0m → 4.0m 시각)
+
+/** 백엔드 (Z-up) → Three.js (Y-up) 위치 변환 + 시각용 스케일 */
 export function backendPosToThree(pos: Vec3): THREE.Vector3 {
-  return new THREE.Vector3(pos.x, pos.z, -pos.y);
+  return new THREE.Vector3(
+    pos.x * VISUAL_SCALE_H,
+    pos.z * VISUAL_SCALE_V,
+    -pos.y * VISUAL_SCALE_H,
+  );
 }
 
-/** 백엔드 (Z-up) → Three.js (Y-up) Quaternion 변환 */
+/** 백엔드 (Z-up) → Three.js (Y-up) Quaternion 변환 (스케일 무관) */
 export function backendQuatToThree(quat: Quat): THREE.Quaternion {
   return new THREE.Quaternion(quat.x, quat.z, -quat.y, quat.w);
 }
 
-/** 백엔드 좌표 배열을 Three.js Vector3 배열로 변환 */
+/** 백엔드 좌표 배열을 Three.js Vector3 배열로 변환 + 시각용 스케일 */
 export function pathToThree(path: Vec3[] | null): THREE.Vector3[] {
   if (!path) return [];
-  return path.map((p) => new THREE.Vector3(p.x, p.z, -p.y));
+  return path.map(
+    (p) =>
+      new THREE.Vector3(
+        p.x * VISUAL_SCALE_H,
+        p.z * VISUAL_SCALE_V,
+        -p.y * VISUAL_SCALE_H,
+      ),
+  );
 }
 ```
 
-> **변환 검증 팁:** 백엔드에 (1, 0, 0)을 보내면 Three.js 화면에서 공이 오른쪽으로, (0, 0, 1)을 보내면 위쪽으로 가야 합니다.
+> **VISUAL_SCALE 메모:** mock_server `catch_ball` 시나리오는 실제 거리 ~11.6m, ~1.5m release. 카메라 시야가 작은 캡스톤 데모에서 한눈에 안 들어와서 H=1.2, V=2.0으로 확대해 표시.
+> 변경 시 CalibrationMarkers의 격자 간격도 같이 영향받음 (자동 적용).
+>
+> **변환 검증 팁:** 백엔드에 (1, 0, 0)을 보내면 Three.js 화면에서 공이 오른쪽으로, (0, 0, 1)을 보내면 위쪽으로 가야 합니다. 'M' 키로 CalibrationMarkers 토글해 좌표 정합 즉시 확인.
 
 ---
 
@@ -445,11 +466,13 @@ export function Ball() {
 
 ---
 
-## 6. 예측 궤적 컴포넌트 (IMU 단독 모드용)
+## 6. 예측 궤적 컴포넌트 (비전/IMU 공용)
 
 ### 6-1. `src/components/TrajectoryLine.tsx`
 
-`predictedPath`는 백엔드가 가끔 한 번씩만 푸시하므로, 매 프레임 폴링 대신 zustand의 **transient subscribe**로 참조 변경 시에만 React state를 갱신합니다.
+실제 코드는 백엔드의 P(Path Preview) 메시지에 의존하지 않고, **FLYING 상태 진입 직후 위치 미분으로 프론트에서 직접 궤적을 예측**합니다. 비전 모드든 IMU 단독 모드든 동일하게 동작합니다.
+
+> 본 가이드의 아래 예시는 P 메시지 기반의 단순 버전입니다. 실제 구현은 src/components/TrajectoryLine.tsx 참고 (등가속도 공식으로 release 시점 v₀ 추정 후 5초 또는 z<0까지 샘플링).
 
 ```tsx
 import { useEffect, useMemo, useState } from "react";
@@ -597,59 +620,37 @@ UI 필드는 WebSocket 핸들러에서 10Hz로 throttle된 채 store에 들어�
 
 ```tsx
 import { useBallStore } from "../stores/ballStore";
-import type { BallState } from "../types/ball";
 
-const STATE_STYLES: Record<BallState, string> = {
-  READY: "bg-state-ready",
-  FLYING: "bg-state-flying",
-  IMPACT: "bg-state-impact",
-};
-
-export function UIPanel() {
+export default function UIPanel() {
   const state = useBallStore((s) => s.state);
   const speed = useBallStore((s) => s.speed);
   const rpm = useBallStore((s) => s.rpm);
 
   return (
-    <div className="absolute top-5 left-5 z-10 flex flex-col gap-4 rounded-xl bg-black/60 p-5 font-sans text-white">
-      <div
-        className={`rounded-full px-4 py-2 text-center text-sm font-bold ${STATE_STYLES[state]}`}
-      >
-        {state}
-      </div>
-
-      <Metric label="AVG SPEED" value={speed.toFixed(1)} unit="km/h" />
-      <Metric label="RPM" value={Math.round(rpm).toString()} unit="rpm" />
-    </div>
-  );
-}
-
-function Metric({
-  label,
-  value,
-  unit,
-}: {
-  label: string;
-  value: string;
-  unit: string;
-}) {
-  return (
-    <div className="flex items-baseline gap-2">
-      <div className="min-w-[60px] text-xs text-neutral-400">{label}</div>
-      <div className="text-3xl font-bold tabular-nums">{value}</div>
-      <div className="text-sm text-neutral-400">{unit}</div>
+    <div className="absolute top-5 left-5 z-10 w-44 rounded-lg bg-dashboard/70 p-4 text-white">
+      <p className="mb-3 text-xs tracking-widest text-accent">● {state}</p>
+      <p className="mb-1 text-[10px] tracking-widest text-accent">AVG SPEED</p>
+      <p className="mb-3 text-xl font-bold tabular-nums">
+        {speed.toFixed(1)} <span className="text-xs font-normal">km/h</span>
+      </p>
+      <p className="mb-1 text-[10px] tracking-widest text-accent">RPM</p>
+      <p className="text-xl font-bold tabular-nums">{Math.round(rpm)}</p>
     </div>
   );
 }
 ```
 
-> **Tailwind v4 메모:** `bg-state-ready`, `bg-state-flying`, `bg-state-impact`는 1-5의 `@theme` 변수에서 **자동 생성된 클래스**입니다. v4는 `--color-*` 토큰이 곧바로 `bg-*`, `text-*` 등 모든 색상 유틸리티로 노출됩니다. v3처럼
-> `theme.extend.colors`를 따로 등록할 필요가 없습니다.
+> **마운트 상태 메모:** UIPanel은 컴포넌트 파일만 완성되어 있고 **MainPage에 마운트되지 않음**.
+> - MainPage 우측 사이드바의 dashboard 카드(RELEASE POINT/AVG SPEED/MOVEMENT)가 동일 데이터를 이미 표시하므로 중복 방지
+> - HistoryPage 또는 다른 페이지에서 import해 사용 가능
+> - MainPage에 추가 마운트가 필요하면 위치 충돌 회피를 위해 `top-5 left-5` → `top-32 left-8` 등으로 조정 권장 (헤더 logo 영역 회피)
 
 > **속도 라벨 메모 (30fps 백엔드 대응)**:
 > - 30fps 카메라(DRGO WC720)에선 릴리즈 직후 50ms 내 프레임이 1~2장 → 순간 릴리즈속도 추정 불가
 > - 따라서 `speed` 필드는 백엔드에서 **비행 중반 평활화 평균값**으로 계산됨 (`01 §4-1` 의 `POS_SMOOTH_WINDOW`)
 > - UI 라벨도 "SPEED" → "AVG SPEED"로 명시해 발표 시 의미 혼선 방지
+
+> **MainPage의 dashboard 카드:** MainPage는 라우팅 단위 페이지로 헤더·뷰토글·우측 사이드바(RELEASE POINT/AVG SPEED/MOVEMENT)·하단 SPIN RPM 카드를 직접 인라인 구성. UIPanel은 이를 대체하지 않고 별도 컴포넌트로 공존.
 
 ---
 
@@ -807,39 +808,75 @@ export function useValidationToggles() {
 
 ---
 
-## 10. 최상위 App
+## 10. 최상위 App + 페이지 통합
 
-### 10-1. `src/App.tsx`
+### 10-1. `src/App.tsx` — 얇은 Router 호출
 
 ```tsx
-import { Scene } from "./components/Scene";
-import { UIPanel } from "./components/UIPanel";
-import { DebugOverlay } from "./components/DebugOverlay";
-import { useBallSocket } from "./hooks/useBallSocket";
-import { useValidationToggles } from "./hooks/useValidationToggles";
+import AppRouter from "./router/AppRouter";
 
 function App() {
-  useBallSocket(); // WebSocket 연결 시작
-  const { showDebug, showMarkers, showHistory } = useValidationToggles();
-
-  return (
-    <div className="relative h-screen w-screen overflow-hidden">
-      <Scene showMarkers={showMarkers} showHistory={showHistory} />
-      <UIPanel />
-      {/* 검증 도구: 개발 빌드에서만 표시. 키 D/M/H로 토글 */}
-      {import.meta.env.DEV && showDebug && <DebugOverlay />}
-    </div>
-  );
+  return <AppRouter />;
 }
 
 export default App;
 ```
 
+### 10-2. `src/router/AppRouter.tsx` — 라우트 정의
+
+```tsx
+import { Route, Routes } from "react-router-dom";
+import MainPage from "../pages/main/MainPage";
+import HistoryPage from "../pages/history/HistoryPage";
+
+export default function AppRouter() {
+  return (
+    <Routes>
+      <Route path="/" element={<MainPage />} />
+      <Route path="/history" element={<HistoryPage />} />
+    </Routes>
+  );
+}
+```
+
+### 10-3. `src/pages/main/MainPage.tsx` — 실제 통합 지점
+
+WebSocket·검증 도구·Scene 모두 MainPage에서 호출 (App.tsx 아님).
+
+```tsx
+import Scene from "../../components/Scene";
+import DebugOverlay from "../../components/DebugOverlay";
+import { useBallSocket } from "../../hooks/useBallSocket";
+import { useValidationToggles } from "../../hooks/useValidationToggles";
+
+export default function MainPage() {
+  useBallSocket(); // WebSocket 연결 시작
+  const { showDebug, showMarkers, showHistory } = useValidationToggles();
+  // ... view toggle state, dashboard subscribers ...
+
+  return (
+    <div className="...">
+      <div className="absolute inset-0">
+        <Scene
+          view={view}
+          showMarkers={showMarkers}
+          showHistory={showHistory}
+        />
+      </div>
+
+      {/* 헤더, view 토글, 우측 사이드바, 하단 RPM 카드 등 */}
+
+      {import.meta.env.DEV && showDebug && <DebugOverlay />}
+    </div>
+  );
+}
+```
+
 > **검증 모드 사용법**:
-> - `D` 키: 우측 하단 raw 값 오버레이 (스피드건·실측 즉석 비교)
-> - `M` 키: 3D 씬의 좌표계 마커 + 1m 격자점
-> - `H` 키: 최근 5회 던지기 trail 흐리게 겹침 (재현성 확인)
-> - `C` 키: 히스토리 초기화
+> - `D` 키: 우측 하단 raw 값 오버레이 (스피드건·실측 즉석 비교) — 기본 켜짐
+> - `M` 키: 3D 씬의 좌표계 마커 + 1m 격자점 — 기본 꺼짐
+> - `H` 키: 최근 5회 던지기 trail 흐리게 겹침 (재현성 확인) — 기본 켜짐
+> - `C` 키: 히스토리 즉시 초기화 (토글 아님)
 
 ### 10-2. `src/main.tsx`
 
@@ -869,11 +906,16 @@ createRoot(document.getElementById("root")!).render(
 
 ### 11-1. 1주차: 목업으로 풀스택 동작 확인
 
-```bash
-# 1. 목업 서버 실행 (00_DATA_PROTOCOL.md 섹션 9의 코드)
+```powershell
+# 1. mock_server 실행 (별도 디렉토리)
+cd ../trackball-mock
+python -m venv trackball_venv
+.\trackball_venv\Scripts\Activate.ps1
+pip install -r requirements.txt
 python mock_server.py
 
-# 2. 프론트엔드 실행
+# 2. 프론트엔드 실행 (별도 터미널)
+cd ../trackball
 bun dev
 # http://localhost:5173 접속
 ```
@@ -995,9 +1037,12 @@ if (import.meta.env.DEV) {
 | 변경 사항                                | 프론트엔드 영향                                   |
 | ---------------------------------------- | ------------------------------------------------- |
 | 백엔드를 웹캠 방식에서 IMU 단독으로 전환 | **0줄 변경** (Path Preview만 추가 표시됨)         |
+| 백엔드 카메라 FPS 변경 (30 ↔ 60)         | **0줄 변경** (WebSocket 60Hz 규약 유지)           |
+| 위치 평활화 윈도우 변경 (백엔드)         | 영향 없음                                         |
+| mock_server → 실 백엔드 전환             | `.env.development.local`의 VITE_WS_URL만 변경     |
 | HSV 임계값 조정                          | 영향 없음                                         |
 | 카메라 캘리브레이션 변경                 | 영향 없음                                         |
-| 시뮬레이션 파라미터 튜닝                 | 영향 없음                                         |
+| coordTransform의 VISUAL_SCALE 튜닝       | 영향 0 (시각만 변경, 데이터 무손실)               |
 | 통신 규약(CSV 필드 순서) 변경            | **반드시 동기 변경 필요** (그래서 절대 변경 금지) |
 
 **프론트엔드는 백엔드 내부 구현을 몰라도 됩니다.** 그저 `00_DATA_PROTOCOL.md`에 약속된 형식의 데이터가 들어오면 그대로 시각화할 뿐입니다.
