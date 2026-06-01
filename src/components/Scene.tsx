@@ -3,9 +3,13 @@ import { Canvas, useThree } from "@react-three/fiber";
 import * as THREE from "three";
 import Ball from "./Ball";
 import TrajectoryLine from "./TrajectoryLine";
+import CalibrationMarkers from "./CalibrationMarkers";
+import HistoryTrails from "./HistoryTrails";
 
 interface SceneProps {
   view: "side" | "catcher";
+  showMarkers?: boolean;
+  showHistory?: boolean;
 }
 
 const VIEW_CONFIG = {
@@ -45,7 +49,11 @@ function CameraSetup({
   return null;
 }
 
-export default function Scene({ view }: SceneProps) {
+export default function Scene({
+  view,
+  showMarkers = false,
+  showHistory = false,
+}: SceneProps) {
   const cfg = VIEW_CONFIG[view];
   return (
     <Canvas key={view} gl={{ alpha: true }}>
@@ -54,6 +62,8 @@ export default function Scene({ view }: SceneProps) {
       <directionalLight position={[10, 15, 5]} intensity={1} />
       <Ball />
       {view === "side" && <TrajectoryLine />}
+      {showMarkers && <CalibrationMarkers />}
+      {showHistory && <HistoryTrails />}
     </Canvas>
   );
 }

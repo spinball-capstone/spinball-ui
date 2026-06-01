@@ -7,7 +7,9 @@ import {
   ResponsiveContainer,
 } from "recharts";
 import Scene from "../../components/Scene";
+import DebugOverlay from "../../components/DebugOverlay";
 import { useBallSocket } from "../../hooks/useBallSocket";
+import { useValidationToggles } from "../../hooks/useValidationToggles";
 import { useBallStore } from "../../stores/ballStore";
 
 type ViewMode = "side" | "catcher";
@@ -29,6 +31,7 @@ const RPM_DUMMY = Array.from({ length: 28 }, (_, i) => ({
 
 export default function MainPage() {
   useBallSocket();
+  const { showDebug, showMarkers, showHistory } = useValidationToggles();
   const [view, setView] = useState<ViewMode>("side");
   const speed = useBallStore((s) => s.speed);
   const rpm = useBallStore((s) => s.rpm);
@@ -91,7 +94,11 @@ export default function MainPage() {
       style={{ backgroundImage: `url('/images/stadium-${view}.png')` }}
     >
       <div className="absolute inset-0">
-        <Scene view={view} />
+        <Scene
+          view={view}
+          showMarkers={showMarkers}
+          showHistory={showHistory}
+        />
       </div>
 
       <header className="absolute top-6 left-8 z-10 flex items-center gap-3">
@@ -239,6 +246,8 @@ export default function MainPage() {
           </ResponsiveContainer>
         </div>
       </section>
+
+      {import.meta.env.DEV && showDebug && <DebugOverlay />}
     </div>
   );
 }
