@@ -183,7 +183,7 @@ export default function MainPage() {
         </div>
 
         <div className="rounded-lg bg-dashboard/70 p-4 text-white">
-          <p className="mb-2 text-xs tracking-widest text-accent">● VELOCITY</p>
+          <p className="mb-2 text-xs tracking-widest text-accent">● AVG SPEED</p>
           <p className="text-3xl font-bold tabular-nums">
             {speed.toFixed(1)} <span className="text-base font-normal">km/h</span>
           </p>
