@@ -7,7 +7,7 @@ import {
   backendQuatToThree,
 } from "../utils/coordTransform";
 
-export default function Ball() {
+export default function Ball({ radius }: { radius: number }) {
   const meshRef = useRef<THREE.Mesh>(null);
   const targetPos = useRef(new THREE.Vector3());
   const targetQuat = useRef(new THREE.Quaternion());
@@ -31,7 +31,7 @@ export default function Ball() {
 
   return (
     <mesh ref={meshRef}>
-      <sphereGeometry args={[0.3, 32, 32]} />
+      <sphereGeometry args={[radius, 32, 32]} />
       <meshStandardMaterial color="white" roughness={0.6} />
     </mesh>
   );

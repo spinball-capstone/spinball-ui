@@ -2,15 +2,14 @@ import { create } from "zustand";
 import { subscribeWithSelector } from "zustand/middleware";
 import type { BallState, Vec3, Quat } from "../types/ball";
 
-// 02_CAMERA_VALIDATION_GUIDE §8-⑥ 재현성 검증: 최근 N회 던지기 trail 보관
+// 재현성 확인용으로 최근 N회 던지기 궤적을 보관
 const MAX_HISTORY = 5;
 const MIN_TRAIL_DIST_M = 0.01; // 1cm 미만 이동은 누적하지 않음 (노이즈 차단)
-const MAX_TRAIL_POINTS = 200; // 안전장치
+const MAX_TRAIL_POINTS = 1000; // 안전장치
 
 interface BallStore {
   quaternion: Quat;
   position: Vec3;
-  predictedPath: Vec3[] | null;
 
   state: BallState;
   speed: number;
@@ -19,6 +18,8 @@ interface BallStore {
   // 재현성 검증용 trail/history
   currentTrail: Vec3[];
   history: Vec3[][];
+  // 수동 기록 중에는 상태(FLYING 등)와 상관없이 위치를 모은다
+  recording: boolean;
 
   setFastTelemetry: (data: { quaternion: Quat; position: Vec3 }) => void;
   setUiTelemetry: (data: {
@@ -26,17 +27,17 @@ interface BallStore {
     speed: number;
     rpm: number;
   }) => void;
-  setPredictedPath: (path: Vec3[] | null) => void;
   appendTrailPoint: (p: Vec3) => void;
   flushTrailToHistory: () => void;
   clearHistory: () => void;
+  startRecording: () => void;
+  stopRecording: () => void;
 }
 
 export const useBallStore = create<BallStore>()(
   subscribeWithSelector((set, get) => ({
     quaternion: { x: 0, y: 0, z: 0, w: 1 },
     position: { x: 0, y: 0, z: 0 },
-    predictedPath: null,
 
     state: "READY",
     speed: 0,
@@ -44,10 +45,10 @@ export const useBallStore = create<BallStore>()(
 
     currentTrail: [],
     history: [],
+    recording: false,
 
     setFastTelemetry: (data) => set(data),
     setUiTelemetry: (data) => set(data),
-    setPredictedPath: (path) => set({ predictedPath: path }),
 
     appendTrailPoint: (p) => {
       const t = get().currentTrail;
@@ -78,5 +79,12 @@ export const useBallStore = create<BallStore>()(
     },
 
     clearHistory: () => set({ history: [], currentTrail: [] }),
+
+    startRecording: () => set({ recording: true, currentTrail: [] }),
+
+    stopRecording: () => {
+      set({ recording: false });
+      get().flushTrailToHistory();
+    },
   })),
 );

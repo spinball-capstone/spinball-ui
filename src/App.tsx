@@ -1,7 +1,7 @@
-import AppRouter from "./router/AppRouter";
+import MainPage from "./pages/main/MainPage";
 
 function App() {
-  return <AppRouter />;
+  return <MainPage />;
 }
 
 export default App;

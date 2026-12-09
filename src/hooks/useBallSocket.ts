@@ -27,8 +27,8 @@ export function useBallSocket() {
         position: pos,
       });
 
-      if (state === "FLYING") store.appendTrailPoint(pos);
-      if (prev === "FLYING" && state === "IMPACT") {
+      if (state === "FLYING" || store.recording) store.appendTrailPoint(pos);
+      if (prev === "FLYING" && state !== "FLYING" && !store.recording) {
         store.flushTrailToHistory();
       }
 
